@@ -79,6 +79,12 @@ jobs:
 
       - name: Dump container logs on failure
         if: failure()
+        run: |
+          docker ps -a
+          docker inspect pilotos-ci --format='{{json .State}}'
+          docker logs pilotos-ci
+      - name: Dump container logs on failure
+        if: failure()
         run: docker logs pilotos-ci
 
       - name: Cleanup container
