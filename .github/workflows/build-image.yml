@@ -1,7 +1,9 @@
-name: Build and Push AI Desktop Image
+name: Test, Build, and Push ParallaxPilot-OS
 
 on:
   push:
+    branches: [ main ]
+  pull_request:
     branches: [ main ]
   workflow_dispatch:
 
@@ -10,7 +12,82 @@ permissions:
   packages: write
 
 jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Build local test image (amd64)
+        run: docker build -t pilotos-test:ci .
+
+      - name: Start container and run automated API/GUI smoke tests
+        run: |
+          docker run -d --name pilotos-ci \
+            --shm-size=1g \
+            --cap-add=SYS_ADMIN \
+            -e AGENT_API_TOKEN="ci-secret-token" \
+            -e VNC_PASSWORD="cipass12" \
+            -p 127.0.0.1:6080:6080 \
+            -p 127.0.0.1:8000:8000 \
+            pilotos-test:ci
+
+          # Wait for FastAPI health endpoint
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0 >/dev/null; then
+              echo "API is healthy"
+              break
+            fi
+            sleep 1
+          done
+
+          # 1. Verify unauthorized access is blocked (must return 401/403)
+          STATUS=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0)
+          if [ "$STATUS" != "401" ] && [ "$STATUS" != "403" ]; then
+            echo "Expected 401/403 without token, got $STATUS"
+            exit 1
+          fi
+
+          AUTH="Authorization: Bearer ci-secret-token"
+
+          # 2. Verify screenshot returns valid base64 PNG
+          curl -fsS -H "$AUTH" http://127.0.0 | python3 -c '
+          import sys, json, base64
+          data = json.load(sys.stdin)
+          raw = base64.b64decode(data["image_base64"])
+          assert raw[:8] == b"\x89PNG\r\n\x1a\n", "Invalid PNG header"
+          print("Screenshot test passed:", len(raw), "bytes")
+          '
+
+          # 3. Verify mouse click, keyboard typing, and key press
+          curl -fsS -X POST -H "$AUTH" -H "Content-Type: application/json" \
+            -d '{"x": 640, "y": 360}' http://127.0.0 >/dev/null
+          curl -fsS -X POST -H "$AUTH" -H "Content-Type: application/json" \
+            -d '{"text": "hello pilot"}' http://127.0.0 >/dev/null
+          curl -fsS -X POST -H "$AUTH" -H "Content-Type: application/json" \
+            -d '{"key": "Return"}' http://127.0.0 >/dev/null
+
+          # 4. Verify workspace file write & read
+          curl -fsS -X POST -H "$AUTH" -H "Content-Type: application/json" \
+            -d '{"path": "ci_check.txt", "content": "ok"}' http://127.0.0 >/dev/null
+          curl -fsS -H "$AUTH" "http://127.0.0" | grep -q '"content":"ok"'
+
+          # 5. Verify AT-SPI2 accessibility tree returns valid JSON
+          curl -fsS -H "$AUTH" "http://127.0.0" | grep -q '"desktop"'
+
+          echo "All smoke tests passed!"
+
+      - name: Dump container logs on failure
+        if: failure()
+        run: docker logs pilotos-ci
+
+      - name: Cleanup container
+        if: always()
+        run: docker rm -f pilotos-ci || true
+
   build-and-push:
+    needs: test
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repo
