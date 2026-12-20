@@ -34,7 +34,7 @@ jobs:
 
           # Wait for FastAPI health endpoint
           for i in $(seq 1 30); do
-            if curl -fsS http://127.0.0 >/dev/null; then
+            if curl -fsS http://127.0.0.1:8000 >/dev/null; then
               echo "API is healthy"
               break
             fi
@@ -42,7 +42,7 @@ jobs:
           done
 
           # 1. Verify unauthorized access is blocked (must return 401/403)
-          STATUS=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0)
+          STATUS=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:8000)
           if [ "$STATUS" != "401" ] && [ "$STATUS" != "403" ]; then
             echo "Expected 401/403 without token, got $STATUS"
             exit 1
@@ -51,7 +51,7 @@ jobs:
           AUTH="Authorization: Bearer ci-secret-token"
 
           # 2. Verify screenshot returns valid base64 PNG
-          curl -fsS -H "$AUTH" http://127.0.0 | python3 -c '
+          curl -fsS -H "$AUTH" http://127.0.0.1:8000 | python3 -c '
           import sys, json, base64
           data = json.load(sys.stdin)
           raw = base64.b64decode(data["image_base64"])
@@ -61,19 +61,19 @@ jobs:
 
           # 3. Verify mouse click, keyboard typing, and key press
           curl -fsS -X POST -H "$AUTH" -H "Content-Type: application/json" \
-            -d '{"x": 640, "y": 360}' http://127.0.0 >/dev/null
+            -d '{"x": 640, "y": 360}' http://127.0.0.1:8000 >/dev/null
           curl -fsS -X POST -H "$AUTH" -H "Content-Type: application/json" \
-            -d '{"text": "hello pilot"}' http://127.0.0 >/dev/null
+            -d '{"text": "hello pilot"}' http://127.0.0.1:8000 >/dev/null
           curl -fsS -X POST -H "$AUTH" -H "Content-Type: application/json" \
-            -d '{"key": "Return"}' http://127.0.0 >/dev/null
+            -d '{"key": "Return"}' http://127.0.0.1:8000 >/dev/null
 
           # 4. Verify workspace file write & read
           curl -fsS -X POST -H "$AUTH" -H "Content-Type: application/json" \
-            -d '{"path": "ci_check.txt", "content": "ok"}' http://127.0.0 >/dev/null
-          curl -fsS -H "$AUTH" "http://127.0.0" | grep -q '"content":"ok"'
+            -d '{"path": "ci_check.txt", "content": "ok"}' http://127.0.0.1:8000 >/dev/null
+          curl -fsS -H "$AUTH" "http://127.0.0.1:8000" | grep -q '"content":"ok"'
 
           # 5. Verify AT-SPI2 accessibility tree returns valid JSON
-          curl -fsS -H "$AUTH" "http://127.0.0" | grep -q '"desktop"'
+          curl -fsS -H "$AUTH" "http://127.0.0.1:8000" | grep -q '"desktop"'
 
           echo "All smoke tests passed!"
 
