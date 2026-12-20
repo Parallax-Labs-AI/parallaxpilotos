@@ -7,6 +7,8 @@ ENV DEBIAN_FRONTEND=noninteractive \
     NO_AT_BRIDGE=0 \
     GTK_MODULES=gail:atk-bridge
 
+# Install desktop environment, browser, accessibility,
+# GUI automation tools, and Control API dependencies.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     openbox \
     tigervnc-standalone-server \
@@ -14,11 +16,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     novnc \
     websockify \
     chromium \
+    chromium-sandbox \
     pcmanfm \
     xdotool \
     scrot \
     xclip \
     xterm \
+    x11-utils \
+    xauth \
     dbus-x11 \
     at-spi2-core \
     python3-pyatspi \
@@ -32,16 +37,28 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     python3-multipart \
     && rm -rf /var/lib/apt/lists/*
 
+# Verify critical Python dependencies during image build.
+RUN python3 -c "import uvicorn, fastapi, pyatspi, multipart"
+
+# Create non-root desktop user.
 RUN useradd -m -s /bin/bash agent
+
 USER agent
 WORKDIR /home/agent
 
-RUN mkdir -p /home/agent/workspace /home/agent/.vnc
+# Create workspace and modern TigerVNC directories.
+RUN mkdir -p \
+    /home/agent/workspace \
+    /home/agent/.config/tigervnc \
+    /home/agent/.local/state/tigervnc
 
+# Install Pilot OS components.
 COPY --chown=agent:agent start.sh /home/agent/start.sh
 COPY --chown=agent:agent agent_api.py /home/agent/agent_api.py
+
 RUN chmod +x /home/agent/start.sh
 
+# noVNC viewer and Control API.
 EXPOSE 6080 8000
 
 CMD ["/home/agent/start.sh"]
