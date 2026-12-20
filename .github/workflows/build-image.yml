@@ -3,7 +3,7 @@ name: Build and Push AI Desktop Image
 on:
   push:
     branches: [ main ]
-  workflow_dispatch: # Lets you click "Run workflow" manually in the GitHub UI
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -35,4 +35,4 @@ jobs:
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: ghcr.io/${{ github.repository_owner }}/ai-desktop:latest
+          tags: ghcr.io/parallax-labs-ai/parallaxpilotos:latest
