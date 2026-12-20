@@ -2,18 +2,20 @@ name: Test, Build, and Push ParallaxPilot-OS
 
 on:
   push:
-    branches: [ main ]
+    branches: [main]
   pull_request:
-    branches: [ main ]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: read
-  packages: write
 
 jobs:
   test:
+    name: Test Pilot OS
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
@@ -22,7 +24,13 @@ jobs:
         run: docker build -t pilotos-test:ci .
 
       - name: Start container and run automated API/GUI smoke tests
+        shell: bash
         run: |
+          set -euo pipefail
+
+          API="http://127.0.0.1:8000"
+          AUTH="Authorization: Bearer ci-secret-token"
+
           docker run -d --name pilotos-ci \
             --shm-size=1g \
             --cap-add=SYS_ADMIN \
@@ -32,74 +40,220 @@ jobs:
             -p 127.0.0.1:8000:8000 \
             pilotos-test:ci
 
-          # Wait for FastAPI health endpoint
-          for i in $(seq 1 30); do
-            if curl -fsS http://127.0.0.1:8000 >/dev/null; then
-              echo "API is healthy"
+          # Wait for FastAPI readiness
+          HEALTHY=0
+
+          for i in $(seq 1 60); do
+            if [ "$(docker inspect -f '{{.State.Running}}' pilotos-ci)" != "true" ]; then
+              echo "ERROR: Pilot OS exited during startup."
+              exit 1
+            fi
+
+            if curl -fsS --max-time 3 "$API/health" >/dev/null 2>&1; then
+              echo "Pilot OS API is healthy!"
+              HEALTHY=1
               break
             fi
+
+            echo "Waiting for Pilot OS ($i/60)..."
             sleep 1
           done
 
-          # 1. Verify unauthorized access is blocked (must return 401/403)
-          STATUS=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:8000)
+          if [ "$HEALTHY" -ne 1 ]; then
+            echo "ERROR: Pilot OS failed to become healthy."
+            exit 1
+          fi
+
+          # 1. Verify unauthenticated access is blocked
+          echo "Testing API authentication..."
+
+          STATUS=$(curl -s --max-time 10 \
+            -o /dev/null -w "%{http_code}" \
+            "$API/screenshot")
+
           if [ "$STATUS" != "401" ] && [ "$STATUS" != "403" ]; then
             echo "Expected 401/403 without token, got $STATUS"
             exit 1
           fi
 
-          AUTH="Authorization: Bearer ci-secret-token"
+          # Verify invalid tokens are rejected
+          STATUS=$(curl -s --max-time 10 \
+            -o /dev/null -w "%{http_code}" \
+            -H "Authorization: Bearer invalid-token" \
+            "$API/screenshot")
 
-          # 2. Verify screenshot returns valid base64 PNG
-          curl -fsS -H "$AUTH" http://127.0.0.1:8000 | python3 -c '
-          import sys, json, base64
+          if [ "$STATUS" != "401" ] && [ "$STATUS" != "403" ]; then
+            echo "Expected 401/403 with invalid token, got $STATUS"
+            exit 1
+          fi
+
+          echo "Authentication tests passed!"
+
+          # 2. Verify screenshot capture
+          echo "Testing screenshot capture..."
+
+          curl -fsS --max-time 30 \
+            -H "$AUTH" "$API/screenshot" | python3 -c '
+          import sys, json, base64, struct
+
           data = json.load(sys.stdin)
-          raw = base64.b64decode(data["image_base64"])
+          raw = base64.b64decode(data["image_base64"], validate=True)
+
           assert raw[:8] == b"\x89PNG\r\n\x1a\n", "Invalid PNG header"
-          print("Screenshot test passed:", len(raw), "bytes")
+
+          width, height = struct.unpack(">II", raw[16:24])
+
+          assert width == 1280, f"Unexpected width: {width}"
+          assert height == 720, f"Unexpected height: {height}"
+
+          print(f"Screenshot test passed: {width}x{height}, {len(raw)} bytes")
           '
 
-          # 3. Verify mouse click, keyboard typing, and key press
-          curl -fsS -X POST -H "$AUTH" -H "Content-Type: application/json" \
-            -d '{"x": 640, "y": 360}' http://127.0.0.1:8000 >/dev/null
-          curl -fsS -X POST -H "$AUTH" -H "Content-Type: application/json" \
-            -d '{"text": "hello pilot"}' http://127.0.0.1:8000 >/dev/null
-          curl -fsS -X POST -H "$AUTH" -H "Content-Type: application/json" \
-            -d '{"key": "Return"}' http://127.0.0.1:8000 >/dev/null
+          # 3. Verify mouse and keyboard controls
+          echo "Testing GUI controls..."
 
-          # 4. Verify workspace file write & read
-          curl -fsS -X POST -H "$AUTH" -H "Content-Type: application/json" \
-            -d '{"path": "ci_check.txt", "content": "ok"}' http://127.0.0.1:8000 >/dev/null
-          curl -fsS -H "$AUTH" "http://127.0.0.1:8000" | grep -q '"content":"ok"'
+          curl -fsS --max-time 15 \
+            -X POST -H "$AUTH" \
+            -H "Content-Type: application/json" \
+            -d '{"x":640,"y":360}' \
+            "$API/click" >/dev/null
 
-          # 5. Verify AT-SPI2 accessibility tree returns valid JSON
-          curl -fsS -H "$AUTH" "http://127.0.0.1:8000" | grep -q '"desktop"'
+          curl -fsS --max-time 15 \
+            -X POST -H "$AUTH" \
+            -H "Content-Type: application/json" \
+            -d '{"text":"hello pilot"}' \
+            "$API/type" >/dev/null
 
-          echo "All smoke tests passed!"
+          curl -fsS --max-time 15 \
+            -X POST -H "$AUTH" \
+            -H "Content-Type: application/json" \
+            -d '{"key":"Return"}' \
+            "$API/key" >/dev/null
+
+          curl -fsS --max-time 15 \
+            -X POST -H "$AUTH" \
+            -H "Content-Type: application/json" \
+            -d '{"x":640,"y":360,"direction":"down","clicks":3}' \
+            "$API/scroll" >/dev/null
+
+          echo "GUI control tests passed!"
+
+          # 4. Verify workspace file management
+          echo "Testing workspace file management..."
+
+          curl -fsS --max-time 15 \
+            -X POST -H "$AUTH" \
+            -H "Content-Type: application/json" \
+            -d '{"path":"ci_check.txt","content":"ok"}' \
+            "$API/files/write" >/dev/null
+
+          curl -fsS --max-time 15 \
+            -H "$AUTH" \
+            "$API/files/read?path=ci_check.txt" | python3 -c '
+          import sys, json
+          data = json.load(sys.stdin)
+          assert data["content"] == "ok"
+          print("File read/write test passed!")
+          '
+
+          curl -fsS --max-time 15 \
+            -H "$AUTH" \
+            "$API/files/list" | python3 -c '
+          import sys, json
+          data = json.load(sys.stdin)
+          assert any(item["name"] == "ci_check.txt" for item in data["items"])
+          print("File listing test passed!")
+          '
+
+          # Verify workspace traversal protection
+          STATUS=$(curl -s --max-time 10 \
+            -o /dev/null -w "%{http_code}" \
+            -H "$AUTH" \
+            --get --data-urlencode "path=../../etc/passwd" \
+            "$API/files/read")
+
+          if [ "$STATUS" != "400" ]; then
+            echo "Expected workspace traversal rejection, got $STATUS"
+            exit 1
+          fi
+
+          echo "Workspace traversal protection test passed!"
+
+          # Verify file deletion
+          curl -fsS --max-time 15 \
+            -X DELETE -H "$AUTH" \
+            "$API/files?path=ci_check.txt" >/dev/null
+
+          STATUS=$(curl -s --max-time 10 \
+            -o /dev/null -w "%{http_code}" \
+            -H "$AUTH" \
+            "$API/files/read?path=ci_check.txt")
+
+          if [ "$STATUS" != "404" ]; then
+            echo "Expected deleted file to return 404, got $STATUS"
+            exit 1
+          fi
+
+          echo "File deletion test passed!"
+
+          # 5. Verify AT-SPI2 accessibility tree
+          echo "Testing accessibility services..."
+
+          curl -fsS --max-time 30 \
+            -H "$AUTH" \
+            "$API/accessibility/tree?max_depth=4" | python3 -c '
+          import sys, json
+          data = json.load(sys.stdin)
+          assert isinstance(data["desktop"], list)
+          print("Accessibility tree response test passed!")
+          print("Detected applications:", len(data["desktop"]))
+          '
+
+          # 6. Verify noVNC web server
+          echo "Testing noVNC..."
+
+          curl -fsS --max-time 15 \
+            http://127.0.0.1:6080/vnc.html >/dev/null
+
+          echo "noVNC web server test passed!"
+
+          # 7. Verify container is still running
+          if [ "$(docker inspect -f '{{.State.Running}}' pilotos-ci)" != "true" ]; then
+            echo "ERROR: Container stopped during testing."
+            exit 1
+          fi
+
+          echo "========================================"
+          echo "  ALL PILOT OS SMOKE TESTS PASSED!"
+          echo "========================================"
 
       - name: Dump container logs on failure
         if: failure()
         run: |
           docker ps -a
-          docker inspect pilotos-ci --format='{{json .State}}'
-          docker logs pilotos-ci
-      - name: Dump container logs on failure
-        if: failure()
-        run: docker logs pilotos-ci
+          docker inspect pilotos-ci --format='{{json .State}}' || true
+          docker logs pilotos-ci || true
 
       - name: Cleanup container
         if: always()
         run: docker rm -f pilotos-ci || true
 
   build-and-push:
+    name: Build and Publish Pilot OS
     needs: test
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    permissions:
+      contents: read
+      packages: write
+
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
 
-      - name: Set up QEMU (for arm64 cross-builds)
+      - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
 
       - name: Set up Docker Buildx
@@ -118,4 +272,8 @@ jobs:
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: ghcr.io/parallax-labs-ai/parallaxpilotos:latest
+          tags: |
+            ghcr.io/parallax-labs-ai/parallaxpilotos:latest
+            ghcr.io/parallax-labs-ai/parallaxpilotos:sha-${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
